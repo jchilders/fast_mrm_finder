@@ -1,11 +1,12 @@
 # mrm — find the most-recently-modified file in a directory tree
 
-Q: Given a directory tree of arbitrary size, what is the fastest way to get the most recently modified file?
+Q: Given a directory tree of arbitrary size, what is the fastest way to get the
+most recently modified file?
 
-This contains a few answers to that question, from a one-liner to
+This repo contains a few answers to that question, from a one-liner to
 batched-stat native walkers, plus the benchmark data that says which one to
-actually use. "Most recently modified" = by **mtime**; assumes time
-collisions are unlikely (true for a normal source tree).
+actually use. "Most recently modified" = by **mtime**; assumes time collisions
+are unlikely (true for a normal source tree).
 
 ## TL;DR — what to use
 
