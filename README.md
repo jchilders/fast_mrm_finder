@@ -1,6 +1,8 @@
 # mrm — find the most-recently-modified file in a directory tree
 
-Several implementations of the same one-shot query, from a one-liner to
+Q: Given a directory tree of arbitrary size, what is the fastest way to get the most recently modified file?
+
+This contains a few answers to that question, from a one-liner to
 batched-stat native walkers, plus the benchmark data that says which one to
 actually use. "Most recently modified" = by **mtime**; assumes time
 collisions are unlikely (true for a normal source tree).
@@ -9,9 +11,7 @@ collisions are unlikely (true for a normal source tree).
 
 | situation | use |
 |---|---|
-| macOS, any cache state | `mrm-bulk` (getattrlistbulk) |
-| Linux, interactive, warm cache | `mrm.sh` or the serial `mrm` binary |
-| Linux, cold cache / huge tree / network or FUSE storage | `mrm-uring` |
+| Almost always | the `mrm` binary |
 | You want `.gitignore` honored automatically | `mrm.sh` with `fd` installed |
 
 The single biggest win is **not traversing junk** (`.git`, `node_modules`,
@@ -19,38 +19,34 @@ build dirs). Everything else is a constant factor on top of that.
 
 ## Files
 
-- `mrm.sh`      — shell function, portable across GNU and BSD/macOS
-                  userlands. Uses `fd` (parallel, `.gitignore`-aware) if
-                  present, else `find -prune`; detects GNU vs BSD `stat`.
-- `mrm.c`       — serial C: prune-walk, `d_type` to skip stat-ing dirs,
-                  `lstat` only regular files, raw-integer mtime max,
-                  one process, no text marshalling. Builds on Linux + macOS.
-- `mrm_bulk.c`  — macOS only. Enumeration and mtime retrieval in the same
-                  syscall via `getattrlistbulk(2)`: each call returns
-                  (name, type, mtime) for a whole batch of entries, so there
-                  is no per-file stat at all — syscalls drop from O(files)
-                  to O(dirs).
-- `mrm_uring.c` — Linux only. Same walk as `mrm.c`, but per-file stats go
-                  through io_uring (`IORING_OP_STATX`, mask = MTIME) at queue
-                  depth 256 so their latency overlaps. Needs `liburing-dev`.
-- `Makefile`    — `make` (serial; + bulk on macOS), `make uring` (Linux),
-                  `make install`.
-- `bench/`      — fixture generators used for the numbers below.
+- `mrm.c`  — one source, one binary. The walker is chosen at compile time:
+  - **macOS**: `getattrlistbulk(2)` — enumeration and mtime retrieval happen
+    in the same syscall: each call returns (name, type, mtime) for a whole
+    batch of entries, so there is no per-file stat at all and syscalls drop
+    from O(files) to O(dirs).
+  - **elsewhere** (Linux, BSDs): serial walk — prune junk dirs, `d_type` to
+    skip stat-ing directories, `lstat` only regular files, raw-integer mtime
+    max, one process, no text marshalling.
+  - `-DMRM_SERIAL` forces the serial walker on macOS (to cross-check the two
+    implementations agree).
+- `mrm.sh` — shell function, portable across GNU and BSD/macOS userlands.
+  Uses `fd` (parallel, `.gitignore`-aware) if present, else `find -prune`;
+  detects GNU vs BSD `stat`. Slower than the binary, but inherits your
+  `.gitignore` when `fd` is installed.
+- `Makefile` — `make`, `make install`.
+- `bench/` — fixture generators used for the numbers below.
 
 ## Build
 
 ```sh
-make            # ./mrm everywhere; also ./mrm-bulk on macOS (no deps)
-make uring      # ./mrm-uring (Linux, needs liburing-dev)
+make            # ./mrm (no deps)
 make install    # -> $PREFIX/bin (default ~/.local/bin)
 ```
 
 ## Usage
 
 ```sh
-./mrm [DIR]            # default DIR = .
-./mrm-bulk [DIR]       # macOS
-./mrm-uring [DIR]      # Linux
+./mrm [DIR]     # default DIR = .
 
 # shell function:
 source mrm.sh
@@ -62,14 +58,14 @@ mrm ~/code/myproject
 ### macOS (APFS, Apple silicon, macOS 26.5; 27k files, warm cache)
 
 Fixture: `bench/gen_tree_scattered.sh` — 8k real source files scattered
-among 14k `node_modules`/`.git` junk files.
+among 14k `node_modules`/`.git` junk files. Min of 15 runs.
 
-| approach | time (min of 15) | note |
+| approach | time | note |
 |---|---:|---|
 | `mrm.sh`, fd branch | 102 ms | fork + fd + xargs + stat + awk |
 | `mrm.sh`, find fallback | 59 ms | BSD find -prune, batch BSD stat |
-| serial C (`mrm`) | 20 ms | one lstat per file |
-| **`mrm-bulk`** | **8 ms** | no per-file syscall at all |
+| `mrm -DMRM_SERIAL` | 21 ms | one lstat per file |
+| **`mrm`** (getattrlistbulk) | **12 ms** | no per-file syscall at all |
 
 Unlike io_uring on Linux (below), `getattrlistbulk` wins **even warm**,
 because it doesn't merely overlap the stat latency — it removes the
@@ -93,7 +89,11 @@ re-parses it; C keeps it as two ints). `strace` of the C run: ~92% of time is
 in `statx`/`getdents`/`openat` — the kernel — so userspace language choice
 (C vs asm) is irrelevant; the syscalls are the floor.
 
-io_uring crossover, 8001 scattered source files:
+### Historical: io_uring batched statx (8001 scattered source files)
+
+An earlier revision carried a Linux io_uring build (`IORING_OP_STATX` at
+queue depth 256, so per-file stat latency overlaps). The data, for the
+record:
 
 | regime | serial C | io_uring statx (QD=256) | winner |
 |---|---:|---:|---|
@@ -101,12 +101,13 @@ io_uring crossover, 8001 scattered source files:
 | cold cache | 65 ms | **41 ms** | io_uring, 1.58× |
 
 io_uring **loses warm** (ring overhead with no latency to hide) and **wins
-cold** (up to 256 inode reads in flight, hiding disk wait). The tell: cold,
-io_uring burns *more* system time yet less wall-clock — overlapped I/O.
-On local NVMe the cold win is ~1.5×; on genuinely high-latency storage
-(network/FUSE), where each stat is a round-trip, the same code scales much
-further. Note io_uring has no `getdents` op, so directory *enumeration* stays
-serial — only the stats overlap.
+cold** (up to 256 inode reads in flight, hiding disk wait); io_uring has no
+`getdents` op, so enumeration stays serial — only the stats overlap. It was
+dropped in the one-source/one-binary consolidation: a 1.5× cold-cache win on
+local NVMe didn't justify a second binary plus a liburing build dep. If you
+live on genuinely high-latency storage (network/FUSE), where each stat is a
+round-trip and the same approach scales much further, it may be worth
+resurrecting from git history.
 
 ## Notes / limits
 
@@ -114,8 +115,8 @@ serial — only the stats overlap.
   newest file requires one `stat` per relevant file — irreducible for a
   one-shot. (macOS sidesteps this with `getattrlistbulk`.) For repeated
   queries, maintain an index instead (`fsevents` / `inotify` / `watchman`).
-- The prune list in the C sources is a `static const char *` array near the
-  top — edit to taste. `mrm.sh` with `fd` instead inherits your `.gitignore`.
+- The prune list in `mrm.c` is a `static const char *` array near the top —
+  edit to taste. `mrm.sh` with `fd` instead inherits your `.gitignore`.
 - Reproduce the numbers: `bench/gen_tree_scattered.sh /tmp/proj` then time
-  `./mrm`, `./mrm-bulk` / `./mrm-uring` against it (cold cache: macOS
-  `sudo purge`, Linux `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`).
+  `./mrm` against it (cold cache: macOS `sudo purge`, Linux
+  `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`).
