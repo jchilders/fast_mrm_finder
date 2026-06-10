@@ -14,13 +14,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const char *PRUNE[] = {".git","node_modules","vendor","target","dist","build",NULL};
-static struct { long sec; long nsec; char path[4096]; } best = {0,0,""};
+static struct { time_t sec; long nsec; char path[4096]; } best = {0,0,""};
 
 static int pruned(const char *n){ for(const char**p=PRUNE;*p;++p) if(!strcmp(n,*p)) return 1; return 0; }
 
-static void record(const char *path, size_t len, long sec, long nsec){
+static void record(const char *path, size_t len, time_t sec, long nsec){
     if(sec > best.sec || (sec == best.sec && nsec > best.nsec)){
         best.sec = sec; best.nsec = nsec;
         memcpy(best.path, path, len+1);
@@ -72,11 +73,11 @@ static void walk(int dfd, char *path, size_t len){
             if(type == VDIR){
                 if(pruned(name)) continue;
                 if(slen + nl + 1 > scap){
-                    scap = scap ? scap : 4096;
-                    while(scap < slen + nl + 1) scap *= 2;
-                    char *ns = realloc(subs, scap);
+                    size_t ncap = scap ? scap : 4096;
+                    while(ncap < slen + nl + 1) ncap *= 2;
+                    char *ns = realloc(subs, ncap);
                     if(!ns) continue;
-                    subs = ns;
+                    subs = ns; scap = ncap;
                 }
                 memcpy(subs + slen, name, nl + 1); slen += nl + 1;
             } else if(type == VREG){
@@ -123,8 +124,12 @@ static void walk(char *path, size_t len){
         if(t==DT_DIR){ if(!pruned(n)) walk(path, cl); }
         else if(t==DT_REG || t==DT_UNKNOWN){
             struct stat st;
-            if(lstat(path,&st)==0 && S_ISREG(st.st_mode))
-                record(path, cl, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+            if(lstat(path,&st)==0){
+                if(S_ISREG(st.st_mode))
+                    record(path, cl, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+                else if(S_ISDIR(st.st_mode) && !pruned(n))
+                    walk(path, cl);   /* dir on a fs that reports DT_UNKNOWN */
+            }
         }
         path[len]='\0';
     }
